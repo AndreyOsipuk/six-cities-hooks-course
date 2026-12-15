@@ -1,26 +1,34 @@
-import {Navigate, useParams} from 'react-router';
-import {useEffect, useRef, useState} from 'react';
+import {Navigate, useLocation, useNavigationType, useParams} from 'react-router';
+import {NavigationType} from 'react-router';
+import {useSearchParams} from 'react-router';
+import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {addTransitionType, startTransition} from 'react';
 import type {ReactNode} from 'react';
 import type {RouteObject} from 'react-router';
-import {FavoritesPage} from '@/pages/favorites';
+import {FavoritesPage, selectVisibleFavoriteOffers} from '@/pages/favorites';
 import {LoginPage} from '@/pages/login';
-import {MainPage} from '@/pages/main';
+import {MainPage, parseSortValue} from '@/pages/main';
 import {NotFoundPage} from '@/pages/not-found';
 import {OfferPage} from '@/pages/offer';
 import {AppLayout} from '@/app/ui/app-layout';
-import {getAuthInfo} from '@/mocks/auth';
+import {readMainSnapshot, saveMainViewDetails, type MainHistorySnapshot} from '@/app/ui/main-history';
+import {useOfferLoader} from '@/hooks/use-offer-loader/use-offer-loader';
+import {useOptimisticFavoriteIntents} from '@/hooks/use-optimistic-favorite/use-optimistic-favorite';
+import {selectOffersByCity} from '@/app/store/catalog-selectors';
+import {PageLoader, RequestError} from '@/shared/ui/page-states/page-states';
 import {
-  CITIES,
-  CITY_NAMES,
-  DEFAULT_CITY_NAME,
-  getFavoriteOffers,
-  getNearbyOffers,
-  getOfferById,
-} from '@/mocks/offers';
-import {getReviewsByOfferId} from '@/mocks/reviews';
-import {changeCity, selectCityName, selectOffers} from '@/app/store';
+  changeCity,
+  fetchFavorites,
+  fetchOffers,
+  selectAuthInfo,
+  selectCatalogStatus,
+  selectCityName,
+  selectFavoriteIds,
+  selectFavoritesList,
+  selectFavoritesStatus,
+} from '@/app/store';
 import {useAppDispatch, useAppSelector, useAppStore} from '@/app/store/hooks';
+import {CITIES, CITY_NAMES, DEFAULT_CITY_NAME} from '@/shared/config/cities';
 
 // Маршруты приложения (React Router 8, Data Mode): `/`, `/login`,
 // `/favorites`, `/offer/:id` и `*` -> 404. Именованные маршруты объявлены
@@ -28,57 +36,144 @@ import {useAppDispatch, useAppSelector, useAppStore} from '@/app/store/hooks';
 // не совпадают с маршрутами и попадают на экран 404, как прочие неизвестные
 // адреса.
 //
-// КТ2 (этап 6): выбранный город и список предложений живут в Redux. Слой
-// app по-прежнему единственное место, где моки подключаются к интерфейсу:
-// хранилище наполняется при старте (app/store/singleton.ts), а здесь
-// страница главной получает пропсы из store. Серверных HTTP-статусов в SPA
-// нет: приватность и 404 проверяются поведением - редиректом или экраном
-// 404 без смены адреса.
+// Этап 7: слой app соединяет сервер и страницы. Главная и избранное
+// читают данные из Redux (их наполняют thunk-и), страница предложения
+// грузится через useOfferLoader (H2): статусы, отмена, автоповтор и
+// экран 404 по несуществующему id. Приватность и обратный guard - по
+// настоящему состоянию сессии из Redux.
+//
+// M6 (этап 9): главная НЕ принадлежит таблице маршрутов - каркас держит
+// её отдельным стабильным слотом под <Activity>, поэтому при уходе на
+// предложение она не размонтируется, а скрывается. Совпадение `/` нужно
+// роутеру (ключи записей истории, ScrollRestoration), поэтому маршрут-слот
+// отрисовывает пустое дерево: экраном главную рисует слот каркаса.
+// Пока главная скрыта, её контекст маршрутизатора заморожен (каркас,
+// app-layout.tsx): URL предложения не подменяет её sort/q, и дерево
+// не перерисовывается на чужих переходах.
 
 const LOGIN_PATH = '/login';
 const MAIN_PATH = '/';
 
+// Служебный экран маршрута: состояния загрузки и ошибки лежат в том же
+// каркасе, что и страницы, - `.page__main` с контейнером и общим `<title>`.
+function RouteStateScreen({children}: {children: ReactNode}) {
+  return (
+    <main className="page__main">
+      <div className="container">
+        <title>Six Cities</title>
+        {children}
+      </div>
+    </main>
+  );
+}
+
 // Приватный маршрут: гостю вместо дерева избранного возвращается редирект
 // на `/login` (replace - без записи в истории), список не рендерится.
+// Пока идёт проверка сеанса, маршруты вовсе не монтируются (AppLayout),
+// так что вошедший с токеном не успевает получить ложный редирект.
 function PrivateRoute({children}: {children: ReactNode}) {
-  const auth = getAuthInfo();
+  const auth = useAppSelector(selectAuthInfo);
 
-  return auth ? children : <Navigate to={LOGIN_PATH} replace />;
+  return auth !== null ? children : <Navigate to={LOGIN_PATH} replace />;
 }
 
 // Обратный guard: авторизованному `/login` не показывается - его возвращает
 // на главную вместо формы входа.
 function GuestRoute({children}: {children: ReactNode}) {
-  const auth = getAuthInfo();
+  const auth = useAppSelector(selectAuthInfo);
 
-  return auth ? <Navigate to={MAIN_PATH} replace /> : children;
+  return auth !== null ? <Navigate to={MAIN_PATH} replace /> : children;
 }
 
-// Адаптер страницы предложения: читает `:id` из адреса, находит мок и
-// передаёт его вместе с отзывами, соседями и статусом авторизации.
-// Неизвестный ID рендерит тот же экран 404, что и маршрут `*`, - URL при
-// этом не меняется.
+// Маршрут-слот главной (M6): совпадение `/` нужно роутеру, но экраном
+// главной управляет каркас - смонтированное дерево живёт в его стабильном
+// слоте и переживает переходы на предложение, вход и избранное.
+function MainSlotRoute() {
+  return null;
+}
+
+// Адаптер страницы предложения (H2): читает `:id` из адреса и грузит
+// предложение, соседей и отзывы через useOfferLoader. Отмена гонок,
+// автоповторы и статусы - внутри хука; здесь только выбор экрана:
+// загрузка - спиннер, 404 - экран 404, сетевой сбой - сообщение и кнопка
+// «Повторить».
 function OfferRoute() {
   const {id} = useParams();
-  const offer = id !== undefined ? getOfferById(id) : undefined;
+  const isAuthorized = useAppSelector((state) => selectAuthInfo(state) !== null);
+  const loader = useOfferLoader(id ?? '');
 
-  if (!offer) {
+  if (loader.status === 'idle' || loader.status === 'loading') {
+    return (
+      <RouteStateScreen>
+        <PageLoader text="Loading offer…" />
+      </RouteStateScreen>
+    );
+  }
+
+  if (loader.status === 'not-found') {
+    return <NotFoundPage />;
+  }
+
+  if (loader.status === 'error') {
+    return (
+      <RouteStateScreen>
+        <RequestError text={loader.error ?? undefined} onRetry={loader.retry} />
+      </RouteStateScreen>
+    );
+  }
+
+  const offer = loader.offer;
+
+  if (offer === null) {
     return <NotFoundPage />;
   }
 
   return (
     <OfferPage
       offer={offer}
-      reviews={getReviewsByOfferId(offer.id)}
-      nearbyOffers={getNearbyOffers(offer.id)}
-      isAuthorized={getAuthInfo() !== null}
+      reviews={loader.reviews}
+      nearbyOffers={loader.nearby}
+      reviewsStatus={loader.reviewsStatus}
+      nearbyStatus={loader.nearbyStatus}
+      onSectionRetry={loader.retry}
+      isAuthorized={isAuthorized}
     />
   );
+}
+
+// Снимок применяется только к своей выдаче: сортировка и поиск записи
+// уже восстановлены из URL и обязаны совпасть с снимком - иначе это
+// память чужого состояния, и восстановление начнётся с первой порции.
+function matchSnapshotToView(
+  snapshot: MainHistorySnapshot | undefined,
+  sort: string,
+  query: string,
+): MainHistorySnapshot | undefined {
+  if (snapshot === undefined) {
+    return undefined;
+  }
+
+  return snapshot.sort === sort && snapshot.query === query ? snapshot : undefined;
 }
 
 // Направление анимации смены города (M3): вперёд или назад по порядку
 // вкладок. Один и тот же город - no-op (подписка это проверяет раньше).
 type CityTransitionType = 'city-forward' | 'city-back';
+
+// Параметры монтирования дерева MainPage (MainRoute): ключ записи истории
+// и восстановленные город/порции/прокрутка (есть - только у монтирования
+// по решению POP-возврата). Смена любого из них перемонтирует страницу с
+// новыми initial-значениями.
+interface MainViewEntry {
+  locationKey: string;
+  // Счётчик восстановлений: монтирование со снимком обязано сменить key,
+  // даже если прежнее дерево монтировалось на ту же запись, - его текущее
+  // состояние принадлежит уже другой выдаче.
+  restoreSerial: number;
+  cityName?: string;
+  portionsCount?: number;
+  scrollY?: number;
+}
 
 function getCityTransitionType(previousCityName: string, nextCityName: string): CityTransitionType {
   return CITY_NAMES.indexOf(nextCityName) > CITY_NAMES.indexOf(previousCityName)
@@ -91,16 +186,111 @@ function getCityTransitionType(previousCityName: string, nextCityName: string): 
 // сразу), а содержимое переводится на новый город переходным обновлением:
 // подписка читает свежий снапшот store, помечает переход типом
 // city-forward / city-back и обновляет отображаемую проекцию внутри
-// startTransition. Список отображаемого города выбирается из тех же
-// данных Redux - без дублирования.
+// startTransition. Список отображаемого города выбирается мемоизированным
+// селектором каталога - без дублирования.
+//
+// Этап 7: каталог приходит с сервера. Пока он не загружен - спиннер;
+// когда сервер недоступен и данных нет - экран ошибки с «Try again».
+// Уже показанный список не сменяется спиннером при фоновой перезагрузке
+// (например, после входа): данные на экране честнее пустого мигания.
+//
+// H7 + M6: смонтированное дерево главной принадлежит ОДНОЙ записи
+// истории (trackedEntryKey). Обычные переходы меняют URL - список
+// следует адресу, порции сбрасывает usePagedList по resetKey. POP на
+// запись, которой дерево не держит (возврат «назад», старт приложения
+// со страницы предложения), решается здесь до первого коммита списка:
+// снимок записи восстанавливает город, порции и прокрутку; записям без
+// снимка список стартует с первой порции. POP на СВОЮ запись ничего не
+// трогает: дерево главной пережило уход скрытым (M6), порции и поиск
+// на месте, прокрутку возвращает каркас.
 function MainRoute() {
   const store = useAppStore();
   const dispatch = useAppDispatch();
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const [searchParams] = useSearchParams();
   const selectedCityName = useAppSelector(selectCityName);
+  const catalogStatus = useAppSelector(selectCatalogStatus);
 
+  const sortValue = parseSortValue(searchParams.get('sort'));
+  const query = searchParams.get('q') ?? '';
+
+  // Запись истории, чьё представление держит смонтированное дерево. Это
+  // состояние (а не ref): решение POP-возврата читается в рендере, а
+  // обычные переходы назначают новую запись рендер-фазой - паттерн
+  // «adjusting state during render», без каскадных эффектов.
+  const [trackedEntryKey, setTrackedEntryKey] = useState(location.key);
+
+  // Параметры монтирования дерева MainPage: ключ записи и восстановленные
+  // город/порции/прокрутка (есть - только у восстановленного монтирования).
+  const [viewEntry, setViewEntry] = useState<MainViewEntry>(() => ({
+    locationKey: location.key,
+    restoreSerial: 0,
+  }));
+
+  // Отображаемый город (M3) стартует выбранным в Redux.
   const [displayedCityName, setDisplayedCityName] = useState(selectedCityName);
   const displayedCityNameRef = useRef(displayedCityName);
 
+  // POP на запись, которой дерево не держит: решение восстановления
+  // принимается при рендере (паттерн «adjusting state during render») -
+  // первый же коммит списка принадлежит восстанавливаемой выдаче. POP на
+  // СВОЮ запись ничего не решает: дерево пережило уход скрытым (M6).
+  if (trackedEntryKey !== location.key) {
+    if (navigationType === NavigationType.Pop) {
+      // Снимок записи - только своей выдачи (sort/q из URL совпадают).
+      const restoredSnapshot = matchSnapshotToView(
+        readMainSnapshot(location.key),
+        sortValue,
+        query,
+      );
+
+      // Восстановление со снимком монтирует дерево ЗАНОВО: serial в key
+      // гарантирует перемонтирование даже тогда, когда прежнее дерево
+      // монтировалось на ту же запись (его состояние - уже чужой выдачи).
+      const nextEntry: MainViewEntry = {
+        locationKey: location.key,
+        restoreSerial:
+          restoredSnapshot === undefined ? viewEntry.restoreSerial : viewEntry.restoreSerial + 1,
+        cityName: restoredSnapshot?.cityName,
+        portionsCount: restoredSnapshot?.portionsCount,
+        scrollY: restoredSnapshot?.scrollY,
+      };
+
+      if (
+        nextEntry.locationKey !== viewEntry.locationKey ||
+        nextEntry.restoreSerial !== viewEntry.restoreSerial ||
+        nextEntry.cityName !== viewEntry.cityName ||
+        nextEntry.portionsCount !== viewEntry.portionsCount ||
+        nextEntry.scrollY !== viewEntry.scrollY
+      ) {
+        setViewEntry(nextEntry);
+      }
+
+      // Город восстановленной записи - в отображаемое состояние синхронно:
+      // список первой отрисовки уже принадлежит восстанавливаемой выдаче.
+      if (nextEntry.cityName !== undefined && displayedCityName !== nextEntry.cityName) {
+        setDisplayedCityName(nextEntry.cityName);
+      }
+    }
+
+    // Обычный переход: дерево главной вслед за адресом держит новую запись.
+    setTrackedEntryKey(location.key);
+  }
+
+  // Город восстановленной записи - в Redux синхронно, до отрисовки:
+  // вкладка и состояние согласованы с первого кадра возврата. Ref
+  // обновляется здесь же - подписка анимации (M3) не должна принять
+  // восстановление за смену города пользователем.
+  useLayoutEffect(() => {
+    if (viewEntry.cityName !== undefined) {
+      displayedCityNameRef.current = viewEntry.cityName;
+      dispatch(changeCity(viewEntry.cityName));
+    }
+  }, [dispatch, viewEntry.cityName]);
+
+  // Анимация смены города (M3): срочное обновление вкладки, переходное -
+  // содержимого с типом направления по порядку городов.
   useEffect(() => {
     function handleStoreChange() {
       const nextCityName = selectCityName(store.getState());
@@ -121,15 +311,49 @@ function MainRoute() {
     return store.subscribe(handleStoreChange);
   }, [store]);
 
+  const hasOffers = useAppSelector((state) => selectOffersByCity(state, displayedCityName).length > 0);
+  // Выдача отображаемого города: мемоизированный селектор каталога (этап 9).
+  const cityOffers = useAppSelector((state) => selectOffersByCity(state, displayedCityName));
+
+  if ((catalogStatus === 'idle' || catalogStatus === 'loading') && !hasOffers) {
+    return (
+      <RouteStateScreen>
+        <PageLoader text="Loading offers…" />
+      </RouteStateScreen>
+    );
+  }
+
+  if (catalogStatus === 'error' && !hasOffers) {
+    return (
+      <RouteStateScreen>
+        <RequestError
+          onRetry={() => {
+            void dispatch(fetchOffers());
+          }}
+        />
+      </RouteStateScreen>
+    );
+  }
+
   const displayedCity = CITIES[displayedCityName] ?? CITIES[DEFAULT_CITY_NAME];
-  const offers = useAppSelector(selectOffers);
 
   return (
     <MainPage
+      // Ключ записи: перемонтировать страницу нужно только решению
+      // восстановления - обычные переходы переиспользуют дерево (M6).
+      // Ключ монтирования: обычные переходы его не меняют (дерево
+      // переиспользуется, M6), а решение восстановления - меняет
+      // счётчиком, чтобы initial-порции и прокрутка применились заново.
+      key={`${viewEntry.locationKey}:${String(viewEntry.restoreSerial)}`}
       cityNames={CITY_NAMES}
       selectedCityName={selectedCityName}
       displayedCity={displayedCity}
-      offers={offers}
+      offers={cityOffers}
+      restoredPortions={viewEntry.portionsCount}
+      restoredScrollY={viewEntry.scrollY}
+      // Стабильная функция модуля: снимок представления пишет страница
+      // после каждого своего коммита, каркас хранит его по ключу записи.
+      onMainViewChange={saveMainViewDetails}
       onCityChange={(cityName) => {
         dispatch(changeCity(cityName));
       }}
@@ -137,18 +361,60 @@ function MainRoute() {
   );
 }
 
+// Избранное: данные всегда с сервера отдельным запросом (GET /favorite),
+// поэтому грузит сам маршрут, а не страница. Видимый список строится по
+// оптимистичному представлению (как счётчик шапки): удалённая карточка
+// исчезает сразу, не дожидаясь подтверждения. Приватность - PrivateRoute.
+function FavoritesRoute() {
+  const dispatch = useAppDispatch();
+  const favoriteIds = useAppSelector(selectFavoriteIds);
+  const list = useAppSelector(selectFavoritesList);
+  const status = useAppSelector(selectFavoritesStatus);
+  const intents = useOptimisticFavoriteIntents();
+
+  useEffect(() => {
+    void dispatch(fetchFavorites());
+  }, [dispatch]);
+
+  const visibleOffers = selectVisibleFavoriteOffers(list, favoriteIds, intents);
+
+  if (status === 'idle' || status === 'loading') {
+    return (
+      <RouteStateScreen>
+        <PageLoader text="Loading favorites…" />
+      </RouteStateScreen>
+    );
+  }
+
+  if (status === 'error') {
+    return (
+      <RouteStateScreen>
+        <RequestError
+          onRetry={() => {
+            void dispatch(fetchFavorites());
+          }}
+        />
+      </RouteStateScreen>
+    );
+  }
+
+  return <FavoritesPage offers={visibleOffers} />;
+}
+
 // Рабочая таблица маршрутов: `getAppRoutes()` вызывается при создании
-// роутера (браузерного или тестового), поэтому demo-флаг и данные читаются
-// в момент создания, а не на этапе импорта модуля.
+// роутера (браузерного или тестового), поэтому данные и guard-ы читаются
+// в момент создания, а не на этапе импорта модуля. Главная передаётся
+// каркасу стабильным элементом (M6): её монтирует и прячет сам каркас,
+// а маршрут `/` в таблице остаётся пустым слотом.
 export function getAppRoutes(): RouteObject[] {
   return [
     {
-      element: <AppLayout />,
+      element: <AppLayout mainSlot={<MainRoute />} />,
       children: [
         {
           path: '/',
           caseSensitive: true,
-          element: <MainRoute />,
+          element: <MainSlotRoute />,
         },
         {
           path: '/login',
@@ -164,7 +430,7 @@ export function getAppRoutes(): RouteObject[] {
           caseSensitive: true,
           element: (
             <PrivateRoute>
-              <FavoritesPage offers={getFavoriteOffers()} />
+              <FavoritesRoute />
             </PrivateRoute>
           ),
         },
